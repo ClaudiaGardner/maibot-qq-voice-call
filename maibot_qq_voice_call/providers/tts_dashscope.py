@@ -24,6 +24,63 @@ from .asr_dashscope import _model_url
 class TTSPlaybackInterrupted(Exception):
     """Raised when barge-in interrupts a TTS turn before playback completes."""
 
+    def __init__(
+        self,
+        *,
+        played_seconds: float = 0.0,
+        total_seconds: float = 0.0,
+    ) -> None:
+        super().__init__("TTS playback interrupted")
+        self.played_seconds = max(0.0, played_seconds)
+        self.total_seconds = max(0.0, total_seconds)
+
+
+_GAIN_LUT_CACHE: dict[tuple[float, float, float], array.array] = {}
+
+
+def _get_gain_lut(gain_db: float, knee_dbfs: float, ceiling_dbfs: float) -> array.array:
+    cache_key = (gain_db, knee_dbfs, ceiling_dbfs)
+    cached = _GAIN_LUT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    gain = 10 ** (gain_db / 20)
+    knee = 10 ** (knee_dbfs / 20)
+    ceiling = 10 ** (ceiling_dbfs / 20)
+    width = max(1e-6, ceiling - knee)
+    lut = array.array("h", [0] * 65536)
+    for raw in range(-32768, 32768):
+        amplified = raw / 32768 * gain
+        sign = -1 if amplified < 0 else 1
+        magnitude = abs(amplified)
+        if magnitude > knee:
+            magnitude = knee + width * math.tanh((magnitude - knee) / width)
+        limited = sign * min(magnitude, ceiling)
+        lut[raw + 32768] = max(-32768, min(32767, round(limited * 32767)))
+    if len(_GAIN_LUT_CACHE) >= 16:
+        _GAIN_LUT_CACHE.clear()
+    _GAIN_LUT_CACHE[cache_key] = lut
+    return lut
+
+
+def _is_recoverable_session_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TTSPlaybackInterrupted, asyncio.CancelledError)):
+        return False
+    message = str(exc).lower()
+    markers = (
+        "session_expired",
+        "session expired",
+        "invalid_request_error",
+        "session",
+        "websocket",
+        "异常关闭",
+        "连接已关闭",
+        "尚未就绪",
+        "broken pipe",
+        "connection reset",
+        "未返回音频",
+    )
+    return any(marker in message for marker in markers)
+
 
 @dataclass(slots=True)
 class TTSPlaybackHandle:
@@ -63,12 +120,16 @@ class DashScopeRealtimeTTS:
         self.websocket: Any | None = None
         self.receiver_task: asyncio.Task[None] | None = None
         self.warm_task: asyncio.Task[None] | None = None
+        self.idle_task: asyncio.Task[None] | None = None
         self.ready_future: asyncio.Future[None] | None = None
         self.first_audio_future: asyncio.Future[float] | None = None
         self.playback_future: asyncio.Future[None] | None = None
         self.response_active = False
         self.response_started_at = 0.0
+        self.playback_started_at = 0.0
+        self.total_audio_seconds = 0.0
         self.playback_until = 0.0
+        self.keep_warm = False
         self.closed = False
         self.generation = 0
 
@@ -91,21 +152,65 @@ class DashScopeRealtimeTTS:
 
         if not audio or self.config.gain_db == 0:
             return audio
-        gain = 10 ** (self.config.gain_db / 20)
-        knee = 10 ** (knee_dbfs / 20)
-        ceiling = 10 ** (ceiling_dbfs / 20)
+        lut = _get_gain_lut(self.config.gain_db, knee_dbfs, ceiling_dbfs)
         samples = array.array("h")
         samples.frombytes(audio)
         for index, sample in enumerate(samples):
-            amplified = sample / 32768 * gain
-            sign = -1 if amplified < 0 else 1
-            magnitude = abs(amplified)
-            if magnitude > knee:
-                width = ceiling - knee
-                magnitude = knee + width * math.tanh((magnitude - knee) / width)
-            limited = sign * min(magnitude, ceiling)
-            samples[index] = max(-32768, min(32767, round(limited * 32767)))
+            samples[index] = lut[sample + 32768]
         return samples.tobytes()
+
+    def is_playing(self) -> bool:
+        playback_grace = max(0.03, self.config.playback_latency_ms / 1000)
+        return bool(
+            self.response_active
+            or self.playback_future is not None
+            or time.monotonic() < self.playback_until + playback_grace
+        )
+
+    def _cancel_idle_release(self) -> None:
+        idle_task = getattr(self, "idle_task", None)
+        if idle_task is not None and not idle_task.done():
+            idle_task.cancel()
+        self.idle_task = None
+
+    def _schedule_rewarm(self) -> None:
+        if getattr(self, "closed", False) or not getattr(self, "keep_warm", True):
+            return
+        existing = getattr(self, "warm_task", None)
+        if existing is not None and not existing.done():
+            return
+        warm_task = asyncio.create_task(self._warm_after_interrupt())
+        warm_task.add_done_callback(self._consume_task_result)
+        self.warm_task = warm_task
+
+    def set_call_active(self, active: bool) -> None:
+        self.keep_warm = active
+        if active:
+            self._cancel_idle_release()
+            return
+        idle_seconds = getattr(self.config, "idle_disconnect_seconds", 0.0)
+        if idle_seconds > 0 and not getattr(self, "closed", False):
+            self._cancel_idle_release()
+            self.idle_task = asyncio.create_task(self._release_when_idle(idle_seconds))
+            self.idle_task.add_done_callback(self._consume_task_result)
+
+    def warm_for_call(self) -> None:
+        self.set_call_active(True)
+        self._schedule_rewarm()
+
+    async def _release_when_idle(self, delay_seconds: float) -> None:
+        try:
+            await asyncio.sleep(delay_seconds)
+        except asyncio.CancelledError:
+            return
+        if self.closed or self.keep_warm or self.is_playing():
+            return
+        async with self.connection_lock:
+            if self.closed or self.keep_warm or self.is_playing():
+                return
+            if self.websocket is not None or self.playback_process is not None:
+                self.logger.info("DashScope 实时 TTS 空闲超时，主动释放长连接避免会话过期")
+                await self._disconnect_locked()
 
     def _consume_task_result(self, task: asyncio.Task[None]) -> None:
         if task.cancelled():
@@ -178,20 +283,39 @@ class DashScopeRealtimeTTS:
             self.ready_future = None
             self.first_audio_future = None
             self.playback_future = None
+            playback_started_at = getattr(self, "playback_started_at", 0.0)
+            total_audio_seconds = getattr(self, "total_audio_seconds", 0.0)
+            played_seconds = (
+                max(0.0, time.monotonic() - playback_started_at)
+                if playback_started_at > 0.0
+                else 0.0
+            )
             self.response_active = False
             self.response_started_at = 0.0
+            self.playback_started_at = 0.0
+            self.total_audio_seconds = 0.0
             self.playback_until = 0.0
             self.status.tts_connected = False
         if ready_future is not None and not ready_future.done():
             ready_future.cancel()
         if first_audio_future is not None and not first_audio_future.done():
             if interrupted:
-                first_audio_future.set_exception(TTSPlaybackInterrupted())
+                first_audio_future.set_exception(
+                    TTSPlaybackInterrupted(
+                        played_seconds=0.0,
+                        total_seconds=total_audio_seconds,
+                    )
+                )
             else:
                 first_audio_future.cancel()
         if playback_future is not None and not playback_future.done():
             if interrupted:
-                playback_future.set_exception(TTSPlaybackInterrupted())
+                playback_future.set_exception(
+                    TTSPlaybackInterrupted(
+                        played_seconds=played_seconds,
+                        total_seconds=total_audio_seconds,
+                    )
+                )
             else:
                 playback_future.set_exception(
                     RuntimeError("DashScope 实时 TTS 播放未完成，连接已关闭")
@@ -230,6 +354,8 @@ class DashScopeRealtimeTTS:
                     self.playback_future = None
                     self.first_audio_future = None
                     self.response_started_at = 0.0
+                    self.playback_started_at = 0.0
+                    self.total_audio_seconds = 0.0
                     if not playback_future.done():
                         playback_future.set_result(None)
             return
@@ -281,10 +407,14 @@ class DashScopeRealtimeTTS:
                         process.stdin.write(audio)
                         await process.stdin.drain()
                         now = time.monotonic()
+                        chunk_seconds = len(audio) / (self.config.sample_rate * 2)
                         async with self.state_lock:
-                            self.playback_until = max(now, self.playback_until) + len(
-                                audio
-                            ) / (self.config.sample_rate * 2)
+                            if self.playback_started_at <= 0.0:
+                                self.playback_started_at = now
+                            self.total_audio_seconds += chunk_seconds
+                            self.playback_until = (
+                                max(now, self.playback_until) + chunk_seconds
+                            )
                         if first_audio is not None and not first_audio.done():
                             first_audio.set_result(time.perf_counter() - started_at)
                     elif event_type == "response.done":
@@ -341,11 +471,13 @@ class DashScopeRealtimeTTS:
                     self.receiver_task = None
                     self.response_active = False
                     self.status.tts_connected = False
-                    should_rewarm = session_ready and not self.closed
+                    should_rewarm = (
+                        session_ready
+                        and not self.closed
+                        and getattr(self, "keep_warm", True)
+                    )
             if should_rewarm:
-                warm_task = asyncio.create_task(self._warm_after_interrupt())
-                warm_task.add_done_callback(self._consume_task_result)
-                self.warm_task = warm_task
+                self._schedule_rewarm()
 
     async def _ensure_connected(self) -> None:
         if self.closed:
@@ -428,64 +560,83 @@ class DashScopeRealtimeTTS:
             return False
         async with self.connection_lock:
             await self._disconnect_locked(interrupted=True)
-        if not self.closed:
-            warm_task = asyncio.create_task(self._warm_after_interrupt())
-            warm_task.add_done_callback(self._consume_task_result)
-            self.warm_task = warm_task
+        if not self.closed and getattr(self, "keep_warm", True):
+            self._schedule_rewarm()
         return True
 
     async def start(self, text: str) -> TTSPlaybackHandle:
         async with self.turn_lock:
-            async with self.state_lock:
-                playing = bool(
-                    self.response_active
-                    or self.playback_future is not None
-                    or time.monotonic()
-                    < self.playback_until
-                    + max(0.03, self.config.playback_latency_ms / 1000)
-                )
-            if playing:
-                await self.stop()
-            started_at = time.perf_counter()
-            await self._ensure_connected()
-            first_audio = asyncio.get_running_loop().create_future()
-            playback_future = asyncio.get_running_loop().create_future()
-            playback_future.add_done_callback(self._consume_future_result)
-            async with self.state_lock:
-                websocket = self.websocket
-                if websocket is None or websocket.closed:
-                    raise RuntimeError("DashScope 实时 TTS WebSocket 尚未就绪")
-                self.first_audio_future = first_audio
-                self.playback_future = playback_future
-                self.response_active = True
-                self.response_started_at = started_at
-                self.playback_until = time.monotonic()
-            try:
-                await websocket.send_json(
-                    self.event("input_text_buffer.append", text=text)
-                )
-                await websocket.send_json(self.event("input_text_buffer.commit"))
-                first_audio_seconds = await asyncio.wait_for(
-                    asyncio.shield(first_audio),
-                    timeout=15,
-                )
-                return TTSPlaybackHandle(
-                    first_audio_seconds=first_audio_seconds,
-                    completion=playback_future,
-                )
-            except BaseException:
-                async with self.connection_lock:
-                    async with self.state_lock:
-                        owns_failed_turn = bool(
-                            self.first_audio_future is first_audio
-                            or self.playback_future is playback_future
-                        )
-                    if owns_failed_turn:
-                        await self._disconnect_locked()
-                raise
+            max_attempts = 2 if getattr(self.config, "retry_on_session_error", True) else 1
+            for attempt in range(max_attempts):
+                async with self.state_lock:
+                    playing = bool(
+                        self.response_active
+                        or self.playback_future is not None
+                        or time.monotonic()
+                        < self.playback_until
+                        + max(0.03, self.config.playback_latency_ms / 1000)
+                    )
+                if playing:
+                    await self.stop()
+                started_at = time.perf_counter()
+                await self._ensure_connected()
+                first_audio = asyncio.get_running_loop().create_future()
+                playback_future = asyncio.get_running_loop().create_future()
+                playback_future.add_done_callback(self._consume_future_result)
+                async with self.state_lock:
+                    websocket = self.websocket
+                    if websocket is None or websocket.closed:
+                        raise RuntimeError("DashScope 实时 TTS WebSocket 尚未就绪")
+                    self.first_audio_future = first_audio
+                    self.playback_future = playback_future
+                    self.response_active = True
+                    self.response_started_at = started_at
+                    self.playback_started_at = 0.0
+                    self.total_audio_seconds = 0.0
+                    self.playback_until = time.monotonic()
+                try:
+                    await websocket.send_json(
+                        self.event("input_text_buffer.append", text=text)
+                    )
+                    await websocket.send_json(self.event("input_text_buffer.commit"))
+                    first_audio_seconds = await asyncio.wait_for(
+                        asyncio.shield(first_audio),
+                        timeout=15,
+                    )
+                    return TTSPlaybackHandle(
+                        first_audio_seconds=first_audio_seconds,
+                        completion=playback_future,
+                    )
+                except BaseException as exc:
+                    owns_failed_turn = False
+                    async with self.connection_lock:
+                        async with self.state_lock:
+                            owns_failed_turn = bool(
+                                self.first_audio_future is first_audio
+                                or self.playback_future is playback_future
+                            )
+                        if owns_failed_turn:
+                            await self._disconnect_locked()
+                    if (
+                        attempt == 0
+                        and max_attempts > 1
+                        and owns_failed_turn
+                        and _is_recoverable_session_error(exc)
+                    ):
+                        logger = getattr(self, "logger", None)
+                        if logger is not None:
+                            logger.warning(
+                                "DashScope 实时 TTS 会话异常，重建连接并重试一次: %s",
+                                exc,
+                            )
+                        continue
+                    raise
+            raise RuntimeError("DashScope 实时 TTS 启动失败")
 
     async def close(self) -> None:
         self.closed = True
+        self.keep_warm = False
+        self._cancel_idle_release()
         warm_task = self.warm_task
         self.warm_task = None
         if warm_task is not None and not warm_task.done():

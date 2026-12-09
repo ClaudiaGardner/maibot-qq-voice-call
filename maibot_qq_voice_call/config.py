@@ -36,6 +36,14 @@ class BridgeSection(PluginConfigBase):
     )
     poll_interval_seconds: float = Field(default=0.25, description="通话状态轮询间隔")
     request_timeout_seconds: float = Field(default=5.0, description="桥接请求超时")
+    reconnect_initial_seconds: float = Field(
+        default=1.0,
+        description="通话桥未就绪或断开时的初始重连间隔",
+    )
+    reconnect_max_seconds: float = Field(
+        default=15.0,
+        description="通话桥自动重连的最大退避间隔",
+    )
 
 
 class AudioSection(PluginConfigBase):
@@ -59,6 +67,10 @@ class AudioSection(PluginConfigBase):
     frame_ms: int = Field(default=30, description="语音活动检测帧长")
     end_of_speech_frames: int = Field(default=18, description="判定说完所需静音帧数")
     barge_in_speech_frames: int = Field(default=18, description="打断 TTS 所需语音帧数")
+    barge_in_threshold_boost_db: float = Field(
+        default=6.0,
+        description="TTS 播放期间抬高的打断能量门限(dB)，用于抑制回声误打断",
+    )
     min_utterance_seconds: float = Field(default=0.7, description="最短语音片段")
     min_speech_seconds: float = Field(default=0.45, description="片段内最短有效语音")
 
@@ -82,6 +94,14 @@ class ASRSection(PluginConfigBase):
         description="DashScope 实时 ASR WebSocket 基础地址",
     )
     final_timeout_seconds: float = Field(default=1.5, description="句尾结果等待超时")
+    corpus_hint: str = Field(
+        default="MaiBot NapCat QQ",
+        description="实时 ASR 基础热词提示；通话时会自动追加机器人昵称与来电者称呼",
+    )
+    idle_disconnect_seconds: float = Field(
+        default=90.0,
+        description="无通话空闲多久后释放实时 ASR 长连接；设为 0 则不主动释放",
+    )
 
 
 class ChatSection(PluginConfigBase):
@@ -108,9 +128,28 @@ class ChatSection(PluginConfigBase):
         default=True,
         description="有近期消息或人物记忆时，由通话模型生成上下文开场白",
     )
+    greeting_max_tokens: int = Field(
+        default=64,
+        description="上下文开场白最大 Token 数；若绑定思考链模型可适当调大",
+    )
     greeting_timeout_seconds: float = Field(
         default=2.5,
         description="上下文开场白生成超时；超时后使用固定问候语",
+    )
+    filter_filler_transcripts: bool = Field(
+        default=False,
+        description="可选：本地过滤纯语气/填充词（如“嗯/哦/好的”），减少无意义模型调用",
+    )
+    merge_incomplete_seconds: float = Field(
+        default=0.0,
+        description=(
+            "可选：识别到未说完句尾（如“然后/因为/那个”）时等待合并下一句的窗口秒数；"
+            "0 表示关闭"
+        ),
+    )
+    reconcile_interrupted_replies: bool = Field(
+        default=True,
+        description="回复被插话打断时，按已播放比例截断并写入对话历史，避免下一轮上下文断裂",
     )
     greeting: str = Field(
         default="喂，你好呀。现在可以直接和我说话啦。",
@@ -162,6 +201,14 @@ class TTSSection(PluginConfigBase):
     )
     gain_db: float = Field(default=8.0, description="播放增益；过高会爆音")
     speech_rate: float = Field(default=1.08, description="语速倍率")
+    idle_disconnect_seconds: float = Field(
+        default=90.0,
+        description="无通话空闲多久后释放实时 TTS 长连接，避免会话过期报错；设为 0 则不主动释放",
+    )
+    retry_on_session_error: bool = Field(
+        default=True,
+        description="TTS 遇到会话过期或连接断开时自动重建连接并重试一次",
+    )
 
 
 class MemorySection(PluginConfigBase):

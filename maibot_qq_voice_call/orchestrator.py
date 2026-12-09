@@ -23,7 +23,13 @@ from .providers import (
     DashScopeRealtimeTTS,
     TTSPlaybackInterrupted,
 )
-from .text import WAIT_TOKEN, normalize_turn_text
+from .text import (
+    WAIT_TOKEN,
+    estimate_spoken_prefix,
+    is_filler_transcript,
+    is_incomplete_transcript,
+    normalize_turn_text,
+)
 
 ReadyCallback = Callable[[bool], Awaitable[None]]
 
@@ -41,7 +47,7 @@ class CallOrchestrator:
         self.status = RuntimeStatus()
         self.http_session: ClientSession | None = None
         self.bridge: BridgeClient | None = None
-        self.chat = MaiBotPhoneChat(ctx, config.chat)
+        self.chat = MaiBotPhoneChat(ctx, config.chat, logger)
         self.context_resolver = CallerContextResolver(ctx, config.chat)
         self.memory_writer = CallMemoryWriter(ctx, config.memory, logger)
         self.tts: DashScopeRealtimeTTS | None = None
@@ -51,6 +57,7 @@ class CallOrchestrator:
             self.status,
             logger,
             on_speech_started=self._on_speech_started,
+            is_tts_playing=self._is_tts_playing,
         )
         self.active_call = asyncio.Event()
         self.stop_event = asyncio.Event()
@@ -58,6 +65,11 @@ class CallOrchestrator:
         self.response_lock = asyncio.Lock()
         self.pending_chat_task: asyncio.Task[str] | None = None
         self.pending_greeting_task: asyncio.Task[str] | None = None
+        self.pending_incomplete_text = ""
+        self.pending_incomplete_invite = ""
+        self.pending_incomplete_task: asyncio.Task[None] | None = None
+        self._last_interrupted_playback: tuple[float, float] | None = None
+        self._ready_callback: ReadyCallback | None = None
         self.close_lock = asyncio.Lock()
         self.closed = False
         self.context_active_invite = ""
@@ -68,7 +80,67 @@ class CallOrchestrator:
         self.call_turns: list[CallTurn] = []
         self.memory_tasks: set[asyncio.Task[None]] = set()
 
-    async def startup(self) -> None:
+    def _is_tts_playing(self) -> bool:
+        if self.tts is None:
+            return False
+        checker = getattr(self.tts, "is_playing", None)
+        return bool(checker()) if callable(checker) else False
+
+    def _set_call_providers_active(self, active: bool) -> None:
+        if self.tts is not None:
+            setter = getattr(self.tts, "set_call_active", None)
+            if callable(setter):
+                setter(active)
+        if self.streaming_asr is not None:
+            setter = getattr(self.streaming_asr, "set_call_active", None)
+            if callable(setter):
+                setter(active)
+
+    def _warm_call_providers(self) -> None:
+        if self.streaming_asr is not None:
+            set_terms = getattr(self.streaming_asr, "set_corpus_terms", None)
+            if callable(set_terms):
+                set_terms((self.chat.bot_nickname, self.caller_context.name))
+            warmer = getattr(self.streaming_asr, "warm_for_call", None)
+            if callable(warmer):
+                warmer()
+        if self.tts is not None:
+            warmer = getattr(self.tts, "warm_for_call", None)
+            if callable(warmer):
+                warmer()
+
+    async def _set_ready(self, ready: bool) -> None:
+        if self.status.ready == ready:
+            return
+        self.status.ready = ready
+        if self._ready_callback is not None:
+            with contextlib.suppress(Exception):
+                await self._ready_callback(ready)
+
+    async def _wait_for_bridge_ready(self) -> bool:
+        assert self.bridge is not None
+        delay = max(0.2, self.config.bridge.reconnect_initial_seconds)
+        max_delay = max(delay, self.config.bridge.reconnect_max_seconds)
+        logged = False
+        while not self.stop_event.is_set():
+            if await self.bridge.health():
+                if logged:
+                    self.logger.info("QQ 通话桥已恢复连接")
+                self.status.last_error = ""
+                return True
+            self.status.last_error = "无法连接 QQ 通话桥，等待自动重连"
+            if not logged:
+                self.logger.warning(
+                    "无法连接 QQ 通话桥（%s），将后台自动重连",
+                    self.config.bridge.base_url,
+                )
+                logged = True
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.stop_event.wait(), timeout=delay)
+            delay = min(max_delay, delay * 2)
+        return False
+
+    async def startup(self, *, wait_for_bridge: bool = False) -> None:
         if self.config.asr.backend not in {"dashscope-realtime", "maibot"}:
             raise RuntimeError("asr.backend 只能是 dashscope-realtime 或 maibot")
         if self.config.tts.backend != "dashscope-realtime":
@@ -76,7 +148,11 @@ class CallOrchestrator:
 
         self.http_session = ClientSession()
         self.bridge = BridgeClient(self.http_session, self.config.bridge)
-        if not await self.bridge.health():
+        if wait_for_bridge:
+            bridge_ok = await self._wait_for_bridge_ready()
+            if not bridge_ok:
+                return
+        elif not await self.bridge.health():
             raise RuntimeError("无法连接 QQ 通话桥，请检查 bridge.base_url 与鉴权 Token")
 
         self.tts = DashScopeRealtimeTTS(
@@ -87,6 +163,7 @@ class CallOrchestrator:
             self.logger,
         )
         await self.tts.startup()
+        self.tts.set_call_active(False)
 
         if self.config.asr.backend == "dashscope-realtime":
             streaming_asr = DashScopeRealtimeASR(
@@ -96,6 +173,7 @@ class CallOrchestrator:
                 self.status,
                 self.logger,
             )
+            streaming_asr.set_corpus_terms((self.chat.bot_nickname,))
             try:
                 await streaming_asr.startup()
             except Exception as exc:
@@ -105,6 +183,7 @@ class CallOrchestrator:
                 )
                 await streaming_asr.close()
             else:
+                streaming_asr.set_call_active(False)
                 self.streaming_asr = streaming_asr
                 self.segmenter.streaming_asr = streaming_asr
         self.status.ready = True
@@ -129,9 +208,12 @@ class CallOrchestrator:
             self.status.active = False
 
     async def run(self, ready_callback: ReadyCallback | None = None) -> None:
+        self._ready_callback = ready_callback
         tasks: list[asyncio.Task[None]] = []
         try:
-            await self.startup()
+            await self.startup(wait_for_bridge=True)
+            if self.stop_event.is_set():
+                return
             if ready_callback is not None:
                 await ready_callback(True)
             tasks = [
@@ -210,19 +292,22 @@ class CallOrchestrator:
     async def speak(self, text: str) -> bool:
         if self.tts is None:
             raise RuntimeError("TTS 客户端尚未初始化")
+        self._last_interrupted_playback = None
         spoken_text = text.strip()
         if not spoken_text:
             return False
         try:
             playback = await self.tts.start(spoken_text)
-        except TTSPlaybackInterrupted:
+        except TTSPlaybackInterrupted as exc:
+            self._last_interrupted_playback = (exc.played_seconds, exc.total_seconds)
             self.logger.info("TTS 在首包前被来电者插话打断")
             return False
         self.status.last_tts_seconds = round(playback.first_audio_seconds, 3)
         self.logger.info("TTS 首个音频包耗时 %.3f 秒", playback.first_audio_seconds)
         try:
             await playback.completion
-        except TTSPlaybackInterrupted:
+        except TTSPlaybackInterrupted as exc:
+            self._last_interrupted_playback = (exc.played_seconds, exc.total_seconds)
             return False
         return True
 
@@ -251,7 +336,43 @@ class CallOrchestrator:
             self.logger.info("来电者已开始说话，跳过上下文开场白")
         await self.stop_speaking()
 
-    async def _handle_transcript(self, transcript: str) -> None:
+    def _cancel_pending_incomplete(self) -> None:
+        task = self.pending_incomplete_task
+        self.pending_incomplete_task = None
+        if task is not None and not task.done():
+            task.cancel()
+        self.pending_incomplete_text = ""
+        self.pending_incomplete_invite = ""
+
+    async def _flush_incomplete_after_delay(
+        self,
+        invite_at: str,
+        buffered_text: str,
+        delay_seconds: float,
+    ) -> None:
+        try:
+            await asyncio.sleep(delay_seconds)
+        except asyncio.CancelledError:
+            return
+        async with self.response_lock:
+            if (
+                not self.active_call.is_set()
+                or self.call_archive_invite != invite_at
+                or self.pending_incomplete_invite != invite_at
+                or self.pending_incomplete_text != buffered_text
+            ):
+                return
+            self.pending_incomplete_text = ""
+            self.pending_incomplete_invite = ""
+            self.pending_incomplete_task = None
+            await self._handle_transcript(buffered_text, allow_incomplete_hold=False)
+
+    async def _handle_transcript(
+        self,
+        transcript: str,
+        *,
+        allow_incomplete_hold: bool = True,
+    ) -> None:
         self.status.last_transcript = transcript
         if self.config.plugin.log_transcripts:
             self.logger.info("用户说: %s", transcript)
@@ -260,6 +381,48 @@ class CallOrchestrator:
         if not normalize_turn_text(accepted):
             self.status.ignored_utterance_count += 1
             return
+
+        had_pending_incomplete = False
+        if (
+            self.pending_incomplete_text
+            and self.pending_incomplete_invite == self.call_archive_invite
+        ):
+            accepted = f"{self.pending_incomplete_text} {accepted}".strip()
+            had_pending_incomplete = True
+            self._cancel_pending_incomplete()
+        elif (
+            self.config.chat.filter_filler_transcripts
+            and is_filler_transcript(accepted)
+        ):
+            self.status.ignored_utterance_count += 1
+            self.logger.info("本地过滤填充词，跳过 LLM 调用: %s", accepted)
+            return
+
+        if (
+            allow_incomplete_hold
+            and not had_pending_incomplete
+            and self.config.chat.merge_incomplete_seconds > 0
+            and is_incomplete_transcript(accepted)
+            and self.call_archive_invite
+        ):
+            self._cancel_pending_incomplete()
+            self.pending_incomplete_text = accepted
+            self.pending_incomplete_invite = self.call_archive_invite
+            self.pending_incomplete_task = asyncio.create_task(
+                self._flush_incomplete_after_delay(
+                    self.call_archive_invite,
+                    accepted,
+                    self.config.chat.merge_incomplete_seconds,
+                ),
+                name="qq-call-incomplete-flush",
+            )
+            self.logger.info(
+                "检测到未说完句尾，等待 %.1fs 合并下一句: %s",
+                self.config.chat.merge_incomplete_seconds,
+                accepted,
+            )
+            return
+
         self.status.utterance_count += 1
         self.status.last_transcript = accepted
 
@@ -312,6 +475,29 @@ class CallOrchestrator:
                     )
                 )
                 self.status.current_call_turn_count = len(self.call_turns)
+            elif (
+                not spoken
+                and self.config.chat.reconcile_interrupted_replies
+                and self._last_interrupted_playback is not None
+                and self.active_call.is_set()
+                and self.call_archive_invite
+            ):
+                played_seconds, total_seconds = self._last_interrupted_playback
+                spoken_prefix = estimate_spoken_prefix(
+                    reply,
+                    played_seconds,
+                    total_seconds,
+                )
+                if spoken_prefix:
+                    self.chat.commit_interrupted_turn(accepted, spoken_prefix)
+                    self.call_turns.append(
+                        CallTurn(
+                            caller_text=accepted,
+                            assistant_text=f"{spoken_prefix}（被插话打断）",
+                            timestamp=time.time(),
+                        )
+                    )
+                    self.status.current_call_turn_count = len(self.call_turns)
 
     async def process_utterances(self) -> None:
         while not self.stop_event.is_set():
@@ -465,6 +651,8 @@ class CallOrchestrator:
         self.status.last_greeting_contextual = False
 
     async def _finish_call(self) -> None:
+        self._cancel_pending_incomplete()
+        self._set_call_providers_active(False)
         if not self.call_archive_invite:
             return
         self.chat.invalidate()
@@ -589,9 +777,18 @@ class CallOrchestrator:
 
     async def monitor_calls(self) -> None:
         assert self.bridge is not None
+        consecutive_failures = 0
+        backoff = max(0.2, self.config.bridge.reconnect_initial_seconds)
+        max_backoff = max(backoff, self.config.bridge.reconnect_max_seconds)
         while not self.stop_event.is_set():
             try:
                 call = await self.bridge.current_call()
+                if consecutive_failures > 0:
+                    self.logger.info("QQ 通话桥查询已恢复正常")
+                    consecutive_failures = 0
+                    backoff = max(0.2, self.config.bridge.reconnect_initial_seconds)
+                    self.status.last_error = ""
+                    await self._set_ready(True)
                 phase = str(call.get("phase") or "unknown")
                 invite_at = str(call.get("inviteAt") or "")
                 self.status.call_phase = phase
@@ -602,6 +799,7 @@ class CallOrchestrator:
                     self._begin_call(invite_at)
                     if self.context_active_invite != invite_at:
                         await self.prepare_caller_context(invite_at, call)
+                    self._warm_call_providers()
                     self.active_call.set()
                     self.status.active = True
                     if self.last_greeted_invite != invite_at:
@@ -609,16 +807,35 @@ class CallOrchestrator:
                         self.logger.info("QQ 语音通话已进入房间")
                         asyncio.create_task(self.greet(invite_at))
                 elif phase in {"ringing", "accepting", "accepted"}:
-                    await self._finish_call()
-                    self._reset_call_state()
+                    if self.call_archive_invite and self.call_archive_invite != invite_at:
+                        await self._finish_call()
+                    self.active_call.clear()
+                    self.status.active = False
+                    self._clear_utterance_queue()
+                    if invite_at:
+                        self._begin_call(invite_at)
+                        if self.context_active_invite != invite_at:
+                            await self.prepare_caller_context(invite_at, call)
+                        self._warm_call_providers()
                 else:
                     await self._finish_call()
                     self._reset_call_state()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                consecutive_failures += 1
                 self.status.last_error = str(exc)
-                self.logger.warning("查询或处理通话状态失败: %s", exc)
+                if consecutive_failures == 1 or consecutive_failures % 10 == 0:
+                    self.logger.warning(
+                        "查询或处理通话状态失败（连续第 %d 次）: %s",
+                        consecutive_failures,
+                        exc,
+                    )
+                if consecutive_failures >= 3:
+                    await self._set_ready(False)
+                    await asyncio.sleep(backoff)
+                    backoff = min(max_backoff, backoff * 2)
+                    continue
             await asyncio.sleep(self.config.bridge.poll_interval_seconds)
 
     async def manual_chat(self, text: str, *, speak: bool = False) -> dict[str, Any]:

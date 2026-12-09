@@ -38,6 +38,8 @@ def pcm_to_wav(pcm: bytes, sample_rate: int) -> bytes:
 
 
 def frame_dbfs(frame: bytes) -> float:
+    if not frame or len(frame) < 2:
+        return -100.0
     samples = array.array("h")
     samples.frombytes(frame)
     if not samples:
@@ -57,6 +59,7 @@ class AudioSegmenter:
         logger,
         *,
         on_speech_started: Callable[[], Awaitable[object]] | None = None,
+        is_tts_playing: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self.status = status
@@ -64,6 +67,7 @@ class AudioSegmenter:
         self.process: asyncio.subprocess.Process | None = None
         self.streaming_asr: StreamingASR | None = None
         self.on_speech_started = on_speech_started
+        self.is_tts_playing = is_tts_playing
         self.frame_bytes = config.sample_rate * config.frame_ms // 1000 * 2
 
     async def close(self) -> None:
@@ -114,6 +118,7 @@ class AudioSegmenter:
         recent_voice: deque[bool] = deque(maxlen=5)
         recording_frames: list[bytes] = []
         speech_frames = 0
+        barge_in_frames = 0
         silent_frames = 0
         noise_floor = -60.0
         streaming_asr_active = False
@@ -135,15 +140,24 @@ class AudioSegmenter:
                         recent_voice.clear()
                         recording_frames.clear()
                         speech_frames = 0
+                        barge_in_frames = 0
                         silent_frames = 0
                         streaming_asr_active = False
                         barge_in_notified = False
                         self.status.recording = False
                         continue
 
+                    tts_playing = bool(
+                        self.is_tts_playing is not None and self.is_tts_playing()
+                    )
                     threshold = max(-48.0, min(-34.0, noise_floor + 10.0))
-                    voiced = dbfs >= threshold
-                    if not voiced and dbfs < -32.0:
+                    effective_threshold = (
+                        min(-20.0, threshold + max(0.0, self.config.barge_in_threshold_boost_db))
+                        if tts_playing
+                        else threshold
+                    )
+                    voiced = dbfs >= effective_threshold
+                    if not tts_playing and not voiced and dbfs < -32.0:
                         noise_floor = noise_floor * 0.98 + dbfs * 0.02
 
                     if not recording_frames:
@@ -152,6 +166,7 @@ class AudioSegmenter:
                         if len(recent_voice) == recent_voice.maxlen and sum(recent_voice) >= 3:
                             recording_frames = list(pre_roll)
                             speech_frames = sum(recent_voice)
+                            barge_in_frames = speech_frames if tts_playing else 0
                             silent_frames = 0
                             self.status.recording = True
                             if self.streaming_asr is not None:
@@ -165,13 +180,16 @@ class AudioSegmenter:
                         streaming_asr_active = await self.streaming_asr.append(frame)
                     if voiced:
                         speech_frames += 1
+                        barge_in_frames = barge_in_frames + 1 if tts_playing else speech_frames
                         silent_frames = 0
                     else:
                         silent_frames += 1
+                        if tts_playing:
+                            barge_in_frames = max(0, barge_in_frames - 1)
 
                     if (
                         not barge_in_notified
-                        and speech_frames >= self.config.barge_in_speech_frames
+                        and barge_in_frames >= self.config.barge_in_speech_frames
                         and self.on_speech_started is not None
                     ):
                         barge_in_notified = True
@@ -228,6 +246,7 @@ class AudioSegmenter:
                     recent_voice.clear()
                     recording_frames.clear()
                     speech_frames = 0
+                    barge_in_frames = 0
                     silent_frames = 0
                     streaming_asr_active = False
                     barge_in_notified = False

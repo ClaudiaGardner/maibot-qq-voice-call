@@ -80,3 +80,29 @@ def clean_tts_text(text: str, *, max_chars: int = 24) -> str:
     if punctuation_index >= max(8, max_chars // 2):
         shortened = shortened[: punctuation_index + 1]
     return shortened.rstrip()
+
+
+def estimate_spoken_prefix(
+    text: str,
+    played_seconds: float,
+    total_seconds: float,
+    *,
+    min_played_seconds: float = 0.25,
+    min_chars: int = 2,
+) -> str:
+    """Estimate the audible prefix already heard before barge-in interruption."""
+
+    cleaned = text.strip()
+    if (
+        not cleaned
+        or played_seconds < min_played_seconds
+        or total_seconds <= 0.0
+    ):
+        return ""
+    fraction = max(0.0, min(1.0, played_seconds / total_seconds))
+    char_count = round(len(cleaned) * fraction)
+    if char_count < min_chars:
+        return ""
+    if char_count >= len(cleaned):
+        return cleaned
+    return cleaned[:char_count].rstrip("，、；： ") + "…"

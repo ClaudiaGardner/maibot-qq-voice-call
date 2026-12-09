@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections import deque
 from typing import Any
 
@@ -13,14 +14,25 @@ from .text import CONTROL_MARKER, WAIT_TOKEN, clean_tts_text
 
 
 class MaiBotPhoneChat:
-    def __init__(self, ctx: PluginContext, config: ChatSection) -> None:
+    def __init__(
+        self,
+        ctx: PluginContext,
+        config: ChatSection,
+        logger: Any | None = None,
+    ) -> None:
         self._ctx = ctx
         self._config = config
+        self._logger = logger or logging.getLogger(__name__)
         self._caller = CallerContext()
         self._history: deque[dict[str, str]] = deque(maxlen=config.history_messages)
+        self._bot_nickname = "麦麦"
         self._bot_identity = ""
         self._generation = 0
         self.update_bot_config({})
+
+    @property
+    def bot_nickname(self) -> str:
+        return self._bot_nickname
 
     def reset(self, caller: CallerContext) -> None:
         self._generation += 1
@@ -38,6 +50,14 @@ class MaiBotPhoneChat:
         self._history.append({"role": "user", "content": text})
         self._history.append({"role": "assistant", "content": reply})
 
+    def commit_interrupted_turn(self, text: str, spoken_prefix: str) -> None:
+        """Record an interrupted turn with only the estimated audible prefix."""
+
+        self._history.append({"role": "user", "content": text})
+        prefix = spoken_prefix.strip()
+        if prefix:
+            self._history.append({"role": "assistant", "content": f"{prefix}（被插话打断）"})
+
     def commit_greeting(self, greeting: str) -> None:
         """Let the next caller turn refer to a fully played contextual greeting."""
 
@@ -54,6 +74,7 @@ class MaiBotPhoneChat:
         else:
             nickname = str(raw_nickname or "").strip()
         nickname = nickname or "麦麦"
+        self._bot_nickname = nickname
         identity = (
             str(personality.get("personality") or "").strip()
             if isinstance(personality, dict)
@@ -100,6 +121,14 @@ class MaiBotPhoneChat:
         if generation != self._generation:
             return WAIT_TOKEN
         raw_reply = str(result.get("response") or "").strip()
+        if not raw_reply:
+            self._logger.warning(
+                "通话模型返回空响应（task=%s max_tokens=%d）；"
+                "若绑定了思考链模型，请适当调大 chat.max_tokens 或改用无思考链快速模型",
+                self._config.task_name,
+                self._config.max_tokens,
+            )
+            return WAIT_TOKEN
         if raw_reply == WAIT_TOKEN:
             return WAIT_TOKEN
         reply = clean_tts_text(raw_reply, max_chars=self._config.max_reply_chars)
@@ -135,7 +164,10 @@ class MaiBotPhoneChat:
             ],
             model=self._config.task_name,
             temperature=self._config.temperature,
-            max_tokens=min(64, self._config.max_tokens),
+            max_tokens=min(
+                max(1, self._config.greeting_max_tokens),
+                self._config.max_tokens,
+            ),
         )
         if not isinstance(result, dict) or not result.get("success"):
             reason = result.get("error") if isinstance(result, dict) else result
@@ -143,6 +175,16 @@ class MaiBotPhoneChat:
         if generation != self._generation:
             return WAIT_TOKEN
         raw_greeting = str(result.get("response") or "").strip()
+        if not raw_greeting:
+            self._logger.warning(
+                "上下文开场白返回空响应（task=%s max_tokens=%d），回退固定问候语",
+                self._config.task_name,
+                min(
+                    max(1, self._config.greeting_max_tokens),
+                    self._config.max_tokens,
+                ),
+            )
+            return WAIT_TOKEN
         if raw_greeting == WAIT_TOKEN:
             return WAIT_TOKEN
         greeting = clean_tts_text(

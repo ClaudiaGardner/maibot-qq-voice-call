@@ -10,6 +10,7 @@ import os
 import time
 import uuid
 from collections import deque
+from collections.abc import Iterable
 from typing import Any
 
 from aiohttp import ClientSession, ClientWSTimeout, WSMsgType
@@ -46,14 +47,79 @@ class DashScopeRealtimeASR:
         self.send_lock = asyncio.Lock()
         self.websocket: Any | None = None
         self.receiver_task: asyncio.Task[None] | None = None
+        self.warm_task: asyncio.Task[None] | None = None
+        self.idle_task: asyncio.Task[None] | None = None
         self.ready_future: asyncio.Future[None] | None = None
         self.pending_commits: deque[asyncio.Future[tuple[str, float]]] = deque()
         self.pending_by_item: dict[str, asyncio.Future[tuple[str, float]]] = {}
         self.pending_results: deque[asyncio.Future[tuple[str, float]]] = deque()
         self.commit_started: dict[asyncio.Future[tuple[str, float]], float] = {}
+        self.corpus_text = self._build_corpus_text(())
         self.buffer_active = False
+        self.keep_warm = False
         self.generation = 0
         self.closed = False
+
+    def _build_corpus_text(self, extra_terms: Iterable[str]) -> str:
+        base = getattr(self.config, "corpus_hint", "MaiBot NapCat QQ")
+        tokens: list[str] = []
+        seen: set[str] = set()
+        for raw in (base, *extra_terms):
+            for part in str(raw or "").replace("，", " ").replace(",", " ").split():
+                term = part.strip()
+                if not term or term == "用户" or term in seen:
+                    continue
+                seen.add(term)
+                tokens.append(term)
+        return " ".join(tokens)[:120]
+
+    def set_corpus_terms(self, extra_terms: Iterable[str]) -> None:
+        self.corpus_text = self._build_corpus_text(extra_terms)
+
+    def _cancel_idle_release(self) -> None:
+        idle_task = getattr(self, "idle_task", None)
+        if idle_task is not None and not idle_task.done():
+            idle_task.cancel()
+        self.idle_task = None
+
+    def _schedule_rewarm(self) -> None:
+        if getattr(self, "closed", False) or not getattr(self, "keep_warm", True):
+            return
+        existing = getattr(self, "warm_task", None)
+        if existing is not None and not existing.done():
+            return
+        task = asyncio.create_task(self._warm_after_disconnect())
+        task.add_done_callback(self._consume_task_result)
+        self.warm_task = task
+
+    def set_call_active(self, active: bool) -> None:
+        self.keep_warm = active
+        if active:
+            self._cancel_idle_release()
+            return
+        idle_seconds = getattr(self.config, "idle_disconnect_seconds", 0.0)
+        if idle_seconds > 0 and not getattr(self, "closed", False):
+            self._cancel_idle_release()
+            self.idle_task = asyncio.create_task(self._release_when_idle(idle_seconds))
+            self.idle_task.add_done_callback(self._consume_task_result)
+
+    def warm_for_call(self) -> None:
+        self.set_call_active(True)
+        self._schedule_rewarm()
+
+    async def _release_when_idle(self, delay_seconds: float) -> None:
+        try:
+            await asyncio.sleep(delay_seconds)
+        except asyncio.CancelledError:
+            return
+        if self.closed or self.keep_warm or self.buffer_active:
+            return
+        async with self.connection_lock:
+            if self.closed or self.keep_warm or self.buffer_active:
+                return
+            if self.websocket is not None:
+                self.logger.info("Qwen 实时 ASR 空闲超时，主动释放长连接避免会话过期")
+                await self._disconnect_locked()
 
     @staticmethod
     def event(event_type: str, **payload: object) -> dict[str, object]:
@@ -127,7 +193,13 @@ class DashScopeRealtimeASR:
                                     "sample_rate": self.audio.sample_rate,
                                     "input_audio_transcription": {
                                         "language": "zh",
-                                        "corpus": {"text": "MaiBot NapCat QQ"},
+                                        "corpus": {
+                                            "text": getattr(
+                                                self,
+                                                "corpus_text",
+                                                "MaiBot NapCat QQ",
+                                            )
+                                        },
                                     },
                                     "turn_detection": None,
                                 },
@@ -242,10 +314,13 @@ class DashScopeRealtimeASR:
                     self.receiver_task = None
                     self.buffer_active = False
                     self.status.asr_connected = False
-                    should_rewarm = session_ready and not self.closed
+                    should_rewarm = (
+                        session_ready
+                        and not self.closed
+                        and getattr(self, "keep_warm", True)
+                    )
             if should_rewarm:
-                task = asyncio.create_task(self._warm_after_disconnect())
-                task.add_done_callback(self._consume_task_result)
+                self._schedule_rewarm()
 
     async def _ensure_connected(self) -> None:
         if self.closed:
@@ -382,6 +457,14 @@ class DashScopeRealtimeASR:
 
     async def close(self) -> None:
         self.closed = True
+        self.keep_warm = False
+        self._cancel_idle_release()
+        warm_task = getattr(self, "warm_task", None)
+        self.warm_task = None
+        if warm_task is not None and not warm_task.done():
+            warm_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await warm_task
         async with self.connection_lock:
             websocket = self.websocket
             if websocket is not None and not websocket.closed:
