@@ -7,7 +7,10 @@ const path = require("node:path");
 const { app, BrowserWindow, ipcMain } = require("electron");
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
-const ALLOWED_COMMANDS = new Set([1, 5, 55]);
+// Verified against LinuxQQ libAVSDKPlugin.so (g_api_funcs):
+// 1=Login, 4=StartCall, 5=Accept, 8=Quit(group/MAV), 10=Close(1v1),
+// 13=GetRoomInfo, 22=CloseMic, 23=OpenMic, 55=OnPenetrateEvent.
+const ALLOWED_COMMANDS = new Set([1, 4, 5, 8, 10, 13, 22, 23, 55]);
 
 function port(value, fallback, name) {
   if (value === undefined || value === "") return fallback;

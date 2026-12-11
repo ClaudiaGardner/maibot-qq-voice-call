@@ -28,7 +28,7 @@ export MAIBOT_QQ_CALL_AVSDK_PATH="$avsdk_path"
 export MAIBOT_QQ_CALL_BRIDGE_TOKEN_FILE="$token_file"
 export PULSE_SERVER="$pulse_server"
 avsdk_dir=$(dirname -- "$avsdk_path")
-export LD_LIBRARY_PATH="$avsdk_dir:$avsdk_dir/bugly${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH="$avsdk_dir:$avsdk_dir/bugly:$HOME/.local/lib/avsdk-deps/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 while true; do
   set +e

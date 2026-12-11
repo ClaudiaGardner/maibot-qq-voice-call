@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections.abc import Iterable
 
 WAIT_TOKEN = "[WAIT]"
 CONTROL_MARKER = "[MAIBOT_QQ_CALL_CONTROL]"
@@ -34,6 +35,27 @@ _INCOMPLETE_SUFFIXES = (
     "所以现在",
 )
 _INCOMPLETE_EXACT = frozenset({"so", "and", "but", "because", "the"})
+_PRANK_NICKNAME_SUFFIX = re.compile(
+    r"(?:邀请.{0,24}(?:加入|进了)群聊.*|加入了?群聊.*|点击欢迎.*|撤回了一条消息.*|拍了拍.*)$"
+)
+
+
+def sanitize_speaker_name(
+    name: str,
+    *,
+    fallback: str = "",
+    max_chars: int = 12,
+) -> str:
+    """Shorten noisy/prank QQ nicknames so prompts don't mistake them for system events."""
+
+    cleaned = re.sub(r"[\r\n\t\[\]]+", " ", str(name or "")).strip()
+    cleaned = _PRANK_NICKNAME_SUFFIX.sub("", cleaned).strip(" ，,。!！:：\"'“”‘’")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return fallback.strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].rstrip()
+    return cleaned or fallback.strip()
 
 
 def normalize_turn_text(text: str) -> str:
@@ -54,6 +76,19 @@ def is_incomplete_transcript(text: str) -> bool:
             or (len(normalized) <= 20 and normalized.endswith(_INCOMPLETE_SUFFIXES))
         )
     )
+
+
+def contains_wake_word(text: str, wake_words: Iterable[str]) -> bool:
+    """Return True when normalized transcript mentions any configured wake word."""
+
+    normalized_text = normalize_turn_text(text).casefold()
+    if not normalized_text:
+        return False
+    for candidate in wake_words:
+        token = normalize_turn_text(str(candidate or "")).casefold()
+        if token and token in normalized_text:
+            return True
+    return False
 
 
 def clean_tts_text(text: str, *, max_chars: int = 24) -> str:

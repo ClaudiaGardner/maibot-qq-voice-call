@@ -8,6 +8,7 @@ import contextlib
 import io
 import math
 import os
+import time
 import wave
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -37,6 +38,40 @@ def pcm_to_wav(pcm: bytes, sample_rate: int) -> bytes:
     return output.getvalue()
 
 
+def normalize_pcm16(
+    pcm: bytes,
+    *,
+    target_peak_dbfs: float = -3.0,
+    max_gain_db: float = 24.0,
+    min_peak_dbfs: float = -55.0,
+) -> bytes:
+    """Boost quiet QQ voice captures cleanly to studio level before ASR."""
+
+    if not pcm or len(pcm) < 2:
+        return pcm
+    even_len = len(pcm) - (len(pcm) % 2)
+    samples = array.array("h")
+    samples.frombytes(pcm[:even_len])
+    peak = max((abs(s) for s in samples), default=0)
+    if peak <= 0:
+        return pcm
+    peak_dbfs = 20.0 * math.log10(peak / 32768.0)
+    if peak_dbfs < min_peak_dbfs or peak_dbfs >= target_peak_dbfs:
+        return pcm
+    gain_db = min(max_gain_db, target_peak_dbfs - peak_dbfs)
+    if gain_db <= 0.5:
+        return pcm
+    gain = 10.0 ** (gain_db / 20.0)
+    for idx, sample in enumerate(samples):
+        scaled = round(sample * gain)
+        if scaled > 32767:
+            scaled = 32767
+        elif scaled < -32768:
+            scaled = -32768
+        samples[idx] = scaled
+    return samples.tobytes()
+
+
 def frame_dbfs(frame: bytes) -> float:
     if not frame or len(frame) < 2:
         return -100.0
@@ -60,6 +95,7 @@ class AudioSegmenter:
         *,
         on_speech_started: Callable[[], Awaitable[object]] | None = None,
         is_tts_playing: Callable[[], bool] | None = None,
+        get_current_speaker: Callable[..., tuple[str, str, str]] | None = None,
     ) -> None:
         self.config = config
         self.status = status
@@ -68,6 +104,7 @@ class AudioSegmenter:
         self.streaming_asr: StreamingASR | None = None
         self.on_speech_started = on_speech_started
         self.is_tts_playing = is_tts_playing
+        self.get_current_speaker = get_current_speaker
         self.frame_bytes = config.sample_rate * config.frame_ms // 1000 * 2
 
     async def close(self) -> None:
@@ -114,12 +151,14 @@ class AudioSegmenter:
         output_queue: asyncio.Queue[CallUtterance],
         stop_event: asyncio.Event,
     ) -> None:
-        pre_roll: deque[bytes] = deque(maxlen=10)
+        pre_roll: deque[bytes] = deque(maxlen=14)
         recent_voice: deque[bool] = deque(maxlen=5)
         recording_frames: list[bytes] = []
         speech_frames = 0
         barge_in_frames = 0
         silent_frames = 0
+        utterance_speech_start_at = 0.0
+        utterance_last_voiced_at = 0.0
         noise_floor = -60.0
         streaming_asr_active = False
         barge_in_notified = False
@@ -168,6 +207,11 @@ class AudioSegmenter:
                             speech_frames = sum(recent_voice)
                             barge_in_frames = speech_frames if tts_playing else 0
                             silent_frames = 0
+                            now_mono = time.monotonic()
+                            utterance_speech_start_at = now_mono - (
+                                len(recent_voice) * self.config.frame_ms / 1000
+                            )
+                            utterance_last_voiced_at = now_mono
                             self.status.recording = True
                             if self.streaming_asr is not None:
                                 streaming_asr_active = await self.streaming_asr.begin(
@@ -182,6 +226,7 @@ class AudioSegmenter:
                         speech_frames += 1
                         barge_in_frames = barge_in_frames + 1 if tts_playing else speech_frames
                         silent_frames = 0
+                        utterance_last_voiced_at = time.monotonic()
                     else:
                         silent_frames += 1
                         if tts_playing:
@@ -213,8 +258,9 @@ class AudioSegmenter:
                         utterance_seconds >= self.config.min_utterance_seconds
                         and speech_seconds >= self.config.min_speech_seconds
                     ):
+                        normalized_pcm = normalize_pcm16(b"".join(recording_frames))
                         wav_bytes = pcm_to_wav(
-                            b"".join(recording_frames),
+                            normalized_pcm,
                             self.config.sample_rate,
                         )
                         if output_queue.full():
@@ -227,10 +273,24 @@ class AudioSegmenter:
                                 ):
                                     dropped.realtime_transcript.cancel()
                                 self.logger.warning("通话语音队列已满，丢弃最早的待处理片段")
+                        if self.get_current_speaker is not None:
+                            try:
+                                sp_name, sp_uin, sp_uid = self.get_current_speaker(
+                                    utterance_speech_start_at,
+                                    utterance_last_voiced_at,
+                                )
+                            except TypeError:
+                                sp_name, sp_uin, sp_uid = self.get_current_speaker()
+                        else:
+                            sp_name, sp_uin, sp_uid = ("", "", "")
                         output_queue.put_nowait(
                             CallUtterance(
                                 wav_bytes=wav_bytes,
                                 realtime_transcript=realtime_transcript,
+                                speaker_name=sp_name,
+                                speaker_uin=sp_uin,
+                                speaker_uid=sp_uid,
+                                created_at=time.monotonic(),
                             )
                         )
                         self.status.queue_size = output_queue.qsize()

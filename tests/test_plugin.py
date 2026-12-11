@@ -100,6 +100,8 @@ def test_manifest_declares_every_host_capability_used_by_runtime() -> None:
         "llm.transcribe_audio",
         "config.get",
         "chat.open_session",
+        "chat.get_group_streams",
+        "chat.get_private_streams",
         "maisaka.context.append",
         "message.get_recent",
         "message.build_readable",

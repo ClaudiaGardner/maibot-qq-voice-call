@@ -15,7 +15,8 @@ Token 至少使用 32 字节随机值。服务不得监听公网地址。
 
 仓库实现额外使用两个仅供 Bridge 内部调用的鉴权端点：AV Host 的
 `POST /v1/invoke` 和 NapCat Bridge 的 `POST /v1/avsdk/output`。它们不是
-MaiBot 插件 API，且命令白名单仅包含登录、接听和 Kernel 数据转发。
+MaiBot 插件 API，且命令白名单仅包含登录、发起/加入通话、接听、退房/挂断、
+房间信息查询、开闭麦与 Kernel 数据转发。
 
 ## 当前通话
 
@@ -23,16 +24,29 @@ MaiBot 插件 API，且命令白名单仅包含登录、接听和 Kernel 数据�
 GET /v1/calls/current
 ```
 
-成功响应：
+成功响应（1v1 与群语音兼容）：
 
 ```json
 {
   "data": {
     "phase": "connected",
+    "callType": "group",
+    "sceneId": 3,
     "inviteAt": "2026-07-30T12:00:00.000Z",
     "callerUid": "platform-internal-uid",
     "callerUin": "123456789",
-    "callerName": "Caller"
+    "callerName": "Caller",
+    "groupId": "987654321",
+    "groupName": "测试群",
+    "micOpen": true,
+    "participants": [
+      { "uid": "u_xxx", "uin": "123456789", "name": "群友A", "audioAvailable": true }
+    ],
+    "activeSpeakerUid": "u_xxx",
+    "activeSpeakerUin": "123456789",
+    "activeSpeakerName": "群友A",
+    "activeSpeakerVolume": 42,
+    "activeSpeakerAt": "2026-07-30T12:00:05.000Z"
   }
 }
 ```
@@ -40,6 +54,7 @@ GET /v1/calls/current
 `phase` 支持：
 
 - `idle`
+- `joining`
 - `ringing`
 - `accepting`
 - `accepted`
@@ -48,6 +63,16 @@ GET /v1/calls/current
 - `error`
 
 只有 `connected` 表示 AVSDK 已进入房间、音频设备可以收发。
+
+## 群语音控制端点
+
+以下端点均需携带 `Authorization: Bearer <token>`：
+
+- `POST /v1/calls/group/join`：加入或接听指定群的语音通话（`{ "groupId": "987654321", "groupName": "测试群", "autoOpenMic": true }`）。若当前正在同一群收到来电邀请则接听，否则调用 `StartCall`（`scene_id=3`）进入群语音房间。
+- `POST /v1/calls/group/leave`（别名 `POST /v1/calls/leave`）：退出当前群语音（`Quit`）或挂断当前 1v1 通话（`Close`）。
+- `POST /v1/calls/group/info`：查询指定群当前语音房间状态（`{ "groupId": "987654321" }`）。
+- `POST /v1/calls/mic`：开关麦克风（`{ "open": true, "notifyServer": true }`）。
+- `POST /v1/config/group-policy`：同步群语音白名单与自动接听/自动开麦策略（`{ "autoAcceptInvites": true, "allowedGroups": ["987654321"], "autoOpenMic": true }`）。
 
 ## 音频边界
 

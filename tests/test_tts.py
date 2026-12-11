@@ -152,3 +152,74 @@ async def test_failed_old_turn_does_not_disconnect_rewarmed_connection() -> None
     tts._disconnect_locked.assert_not_awaited()
     replacement_first_audio.cancel()
     replacement_playback.cancel()
+
+
+@pytest.mark.asyncio
+async def test_tts_prebuffers_initial_chunks_before_writing_to_pacat() -> None:
+    import base64
+    import json
+
+    from aiohttp import WSMsgType
+
+    class FakeStdin:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            self.writes.append(data)
+
+        async def drain(self) -> None:
+            return None
+
+    class FakeWS:
+        def __init__(self, payloads: list[dict[str, object]]) -> None:
+            self._payloads = payloads
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if not self._payloads:
+                raise StopAsyncIteration
+            return SimpleNamespace(
+                type=WSMsgType.TEXT,
+                data=json.dumps(self._payloads.pop(0)),
+            )
+
+    tts = object.__new__(DashScopeRealtimeTTS)
+    tts.state_lock = asyncio.Lock()
+    tts.config = TTSSection(sample_rate=24000, playback_latency_ms=100, gain_db=0.0)
+    tts.status = SimpleNamespace(tts_connected=True)
+    tts.closed = True
+    tts.keep_warm = False
+    tts.generation = 1
+    tts.ready_future = asyncio.get_running_loop().create_future()
+    tts.ready_future.set_result(None)
+    tts.first_audio_future = asyncio.get_running_loop().create_future()
+    tts.playback_future = asyncio.get_running_loop().create_future()
+    tts.response_active = True
+    tts.response_started_at = time.perf_counter()
+    tts.playback_started_at = 0.0
+    tts.total_audio_seconds = 0.0
+    tts.playback_until = 0.0
+
+    # 100ms at 24kHz s16le = 4800 bytes. Send two 3000B chunks (~62.5ms each) + done.
+    chunk = b"\x01\x00" * 1500
+    encoded = base64.b64encode(chunk).decode("ascii")
+    ws = FakeWS(
+        [
+            {"type": "response.audio.delta", "delta": encoded},
+            {"type": "response.audio.delta", "delta": encoded},
+            {"type": "response.done"},
+        ]
+    )
+    stdin = FakeStdin()
+    proc = SimpleNamespace(stdin=stdin)
+
+    await tts._receive_events(ws, proc, 1)
+
+    # First two chunks must be coalesced into a single 6000B burst (+ 40ms tail pad).
+    assert len(stdin.writes) == 2
+    assert len(stdin.writes[0]) == 6000
+    assert len(stdin.writes[1]) == int(24000 * 2 * 0.04)
+    assert tts.first_audio_future.done()

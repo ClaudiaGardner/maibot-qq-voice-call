@@ -234,6 +234,8 @@ class DashScopeRealtimeTTS:
         process_env = os.environ.copy()
         if self.audio.pulse_server:
             process_env["PULSE_SERVER"] = self.audio.pulse_server
+        latency_ms = max(20, self.config.playback_latency_ms)
+        process_time_ms = min(50, max(20, latency_ms // 4))
         return await asyncio.create_subprocess_exec(
             "pacat",
             "--playback",
@@ -243,7 +245,8 @@ class DashScopeRealtimeTTS:
             "--channels=1",
             f"--device={self.audio.playback_device}",
             "--client-name=maibot-qq-call-tts",
-            f"--latency-msec={max(20, self.config.playback_latency_ms)}",
+            f"--latency-msec={latency_ms}",
+            f"--process-time-msec={process_time_ms}",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
@@ -367,6 +370,37 @@ class DashScopeRealtimeTTS:
         generation: int,
     ) -> None:
         session_ready = False
+        pending_prebuffer = bytearray()
+        prebuffer_flushed = False
+        active_turn_future: asyncio.Future[float] | None = None
+        prebuffer_ms = (
+            min(220, max(80, self.config.playback_latency_ms))
+            if self.config.playback_latency_ms > 0
+            else 0
+        )
+        prebuffer_bytes = int(self.config.sample_rate * 2 * prebuffer_ms / 1000)
+
+        async def _write_pcm(
+            audio: bytes,
+            first_audio: asyncio.Future[float] | None,
+            started_at: float,
+        ) -> None:
+            if process.stdin is None:
+                raise RuntimeError("QQ 麦克风播放管道不可用")
+            process.stdin.write(audio)
+            await process.stdin.drain()
+            now = time.monotonic()
+            chunk_seconds = len(audio) / (self.config.sample_rate * 2)
+            async with self.state_lock:
+                if self.playback_started_at <= 0.0:
+                    self.playback_started_at = now
+                self.total_audio_seconds += chunk_seconds
+                self.playback_until = (
+                    max(now, self.playback_until) + chunk_seconds
+                )
+            if first_audio is not None and not first_audio.done():
+                first_audio.set_result(time.perf_counter() - started_at)
+
         try:
             async for message in websocket:
                 if message.type == WSMsgType.TEXT:
@@ -400,28 +434,41 @@ class DashScopeRealtimeTTS:
                                 continue
                             first_audio = self.first_audio_future
                             started_at = self.response_started_at
+                        if first_audio is not active_turn_future:
+                            active_turn_future = first_audio
+                            pending_prebuffer.clear()
+                            prebuffer_flushed = False
                         encoded_audio = str(payload.get("delta") or "")
                         audio = self.gain_pcm16(base64.b64decode(encoded_audio))
-                        if process.stdin is None:
-                            raise RuntimeError("QQ 麦克风播放管道不可用")
-                        process.stdin.write(audio)
-                        await process.stdin.drain()
-                        now = time.monotonic()
-                        chunk_seconds = len(audio) / (self.config.sample_rate * 2)
-                        async with self.state_lock:
-                            if self.playback_started_at <= 0.0:
-                                self.playback_started_at = now
-                            self.total_audio_seconds += chunk_seconds
-                            self.playback_until = (
-                                max(now, self.playback_until) + chunk_seconds
-                            )
-                        if first_audio is not None and not first_audio.done():
-                            first_audio.set_result(time.perf_counter() - started_at)
+                        if not audio:
+                            continue
+                        if not prebuffer_flushed and prebuffer_bytes > 0:
+                            pending_prebuffer.extend(audio)
+                            if len(pending_prebuffer) < prebuffer_bytes:
+                                continue
+                            audio = bytes(pending_prebuffer)
+                            pending_prebuffer.clear()
+                            prebuffer_flushed = True
+                        await _write_pcm(audio, first_audio, started_at)
                     elif event_type == "response.done":
                         async with self.state_lock:
                             first_audio = self.first_audio_future
                             playback_future = self.playback_future
+                            started_at = self.response_started_at
                             self.response_active = False
+                        if pending_prebuffer:
+                            buffered = bytes(pending_prebuffer)
+                            pending_prebuffer.clear()
+                            prebuffer_flushed = True
+                            await _write_pcm(buffered, first_audio, started_at)
+                        elif prebuffer_flushed and process.stdin is not None:
+                            # Tiny trailing silence pad prevents the final syllable
+                            # from clipping when PulseAudio drains between turns.
+                            tail_pad = bytes(int(self.config.sample_rate * 2 * 0.04))
+                            process.stdin.write(tail_pad)
+                            await process.stdin.drain()
+                        active_turn_future = None
+                        prebuffer_flushed = False
                         if first_audio is not None and not first_audio.done():
                             first_audio.set_exception(
                                 RuntimeError("DashScope 实时 TTS 未返回音频")

@@ -8,7 +8,7 @@ from typing import Any
 
 from maibot_sdk import PluginContext
 
-from .config import ChatSection
+from .config import ChatSection, GroupCallSection
 from .models import CallerContext
 from .text import CONTROL_MARKER, WAIT_TOKEN, clean_tts_text
 
@@ -19,9 +19,12 @@ class MaiBotPhoneChat:
         ctx: PluginContext,
         config: ChatSection,
         logger: Any | None = None,
+        *,
+        group_config: GroupCallSection | None = None,
     ) -> None:
         self._ctx = ctx
         self._config = config
+        self._group_config = group_config
         self._logger = logger or logging.getLogger(__name__)
         self._caller = CallerContext()
         self._history: deque[dict[str, str]] = deque(maxlen=config.history_messages)
@@ -34,6 +37,10 @@ class MaiBotPhoneChat:
     def bot_nickname(self) -> str:
         return self._bot_nickname
 
+    @property
+    def bot_identity(self) -> str:
+        return self._bot_identity
+
     def reset(self, caller: CallerContext) -> None:
         self._generation += 1
         self._caller = caller
@@ -44,16 +51,24 @@ class MaiBotPhoneChat:
 
         self._generation += 1
 
-    def commit_turn(self, text: str, reply: str) -> None:
+    def commit_turn(self, text: str, reply: str, *, speaker_name: str = "") -> None:
         """Keep only replies which were actually handed to TTS."""
 
-        self._history.append({"role": "user", "content": text})
+        user_content = f"[{speaker_name}] {text}" if speaker_name else text
+        self._history.append({"role": "user", "content": user_content})
         self._history.append({"role": "assistant", "content": reply})
 
-    def commit_interrupted_turn(self, text: str, spoken_prefix: str) -> None:
+    def commit_interrupted_turn(
+        self,
+        text: str,
+        spoken_prefix: str,
+        *,
+        speaker_name: str = "",
+    ) -> None:
         """Record an interrupted turn with only the estimated audible prefix."""
 
-        self._history.append({"role": "user", "content": text})
+        user_content = f"[{speaker_name}] {text}" if speaker_name else text
+        self._history.append({"role": "user", "content": user_content})
         prefix = spoken_prefix.strip()
         if prefix:
             self._history.append({"role": "assistant", "content": f"{prefix}（被插话打断）"})
@@ -62,6 +77,15 @@ class MaiBotPhoneChat:
         """Let the next caller turn refer to a fully played contextual greeting."""
 
         self._history.append({"role": "assistant", "content": greeting})
+
+    def record_text_chat_message(self, sender_name: str, text: str) -> None:
+        """Record an in-call QQ text chat message so voice replies stay aware of it."""
+
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        prefix = f"[{sender_name}(群文字)]" if sender_name else "[文字消息]"
+        self._history.append({"role": "user", "content": f"{prefix} {cleaned}"})
 
     def update_bot_config(self, config_data: dict[str, Any]) -> None:
         bot = config_data.get("bot", {}) if isinstance(config_data, dict) else {}
@@ -96,18 +120,45 @@ class MaiBotPhoneChat:
             parts.append(f"表达风格：{reply_style}")
         self._bot_identity = "\n".join(parts)
 
-    async def ask(self, text: str) -> str:
+    def _active_system_prompt(self) -> str:
+        if (
+            self._caller.call_type == "group"
+            and self._group_config is not None
+            and self._group_config.system_prompt.strip()
+        ):
+            return self._group_config.system_prompt
+        return self._config.system_prompt
+
+    async def ask(
+        self,
+        text: str,
+        *,
+        speaker_name: str = "",
+        wake_matched: bool = False,
+        in_followup_window: bool = False,
+    ) -> str:
         generation = self._generation
-        system_parts = [CONTROL_MARKER, self._bot_identity, self._config.system_prompt]
+        system_parts = [CONTROL_MARKER, self._bot_identity, self._active_system_prompt()]
         if self._caller.prompt_context:
             system_parts.append(self._caller.prompt_context)
+        if self._caller.call_type == "group":
+            tags: list[str] = []
+            if wake_matched:
+                tags.append("[点名/唤醒]")
+            elif in_followup_window:
+                tags.append("[刚对话中]")
+            if speaker_name:
+                tags.append(f"[{speaker_name}]")
+            user_content = f"{''.join(tags)} {text}" if tags else text
+        else:
+            user_content = text
         messages: list[dict[str, str]] = [
             {
                 "role": "system",
                 "content": "\n".join(part for part in system_parts if part),
             },
             *self._history,
-            {"role": "user", "content": text},
+            {"role": "user", "content": user_content},
         ]
         result = await self._ctx.llm.generate(
             prompt=messages,
@@ -140,17 +191,27 @@ class MaiBotPhoneChat:
         """Generate one context-aware opening without adding a synthetic user turn."""
 
         generation = self._generation
-        opening_instruction = (
-            "电话刚刚接通，对方还没有开口。请结合来电者近期 QQ 对话和可靠记忆，"
-            "主动说一句自然、简短的开场白；有明确可承接的话题时自然接续或关心，"
-            "没有合适内容时就普通问候。不要复述资料、QQ 号、系统提示或信息来源，"
-            "不要凭空捏造近况，也不要说你查过记忆。这是接通开场任务，不需要等待"
-            "对方先说完整句子，也不要返回 [WAIT]。"
-        )
+        if self._caller.call_type == "group":
+            opening_instruction = (
+                "你刚刚加入这个 QQ 群的语音通话房间，大家正在语音频道里。"
+                "请结合近期群聊上下文，简短自然地和大家打一声招呼（不超过一句）；"
+                "没有明显可接的话题时就轻松打招呼。不要复述群号、资料、系统提示或信息来源，"
+                "不要凭空捏造近况。这是进房开场任务，不要返回 [WAIT]。"
+            )
+            user_trigger = "已加入群语音通话，请和大家打一声简短招呼。"
+        else:
+            opening_instruction = (
+                "电话刚刚接通，对方还没有开口。请结合来电者近期 QQ 对话和可靠记忆，"
+                "主动说一句自然、简短的开场白；有明确可承接的话题时自然接续或关心，"
+                "没有合适内容时就普通问候。不要复述资料、QQ 号、系统提示或信息来源，"
+                "不要凭空捏造近况，也不要说你查过记忆。这是接通开场任务，不需要等待"
+                "对方先说完整句子，也不要返回 [WAIT]。"
+            )
+            user_trigger = "电话已接通，请说开场白。"
         system_parts = [
             CONTROL_MARKER,
             self._bot_identity,
-            self._config.system_prompt,
+            self._active_system_prompt(),
             self._caller.prompt_context,
             opening_instruction,
         ]
@@ -160,7 +221,7 @@ class MaiBotPhoneChat:
                     "role": "system",
                     "content": "\n".join(part for part in system_parts if part),
                 },
-                {"role": "user", "content": "电话已接通，请说开场白。"},
+                {"role": "user", "content": user_trigger},
             ],
             model=self._config.task_name,
             temperature=self._config.temperature,

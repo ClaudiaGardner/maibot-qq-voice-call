@@ -339,3 +339,187 @@ async def test_call_reset_clears_buffered_utterances() -> None:
     assert orchestrator.utterance_queue.empty()
     assert transcript.cancelled()
     assert orchestrator.status.queue_size == 0
+
+
+@pytest.mark.asyncio
+async def test_resolve_chat_stream_prefers_real_default_scope_over_ghost_primary() -> None:
+    from maibot_qq_voice_call.context import resolve_chat_stream
+
+    open_session = AsyncMock(side_effect=RuntimeError("目标存在多个聊天流"))
+    get_group_streams = AsyncMock(
+        return_value={
+            "success": True,
+            "streams": [
+                {
+                    "session_id": "ghost-primary-stream",
+                    "stream_id": "ghost-primary-stream",
+                    "group_id": "900000001",
+                    "group_name": None,
+                    "account_id": "1000000001",
+                    "scope": "primary",
+                },
+                {
+                    "session_id": "real-group-stream",
+                    "stream_id": "real-group-stream",
+                    "group_id": "900000001",
+                    "group_name": "测试语音群",
+                    "account_id": "1000000001",
+                    "scope": None,
+                },
+            ],
+        }
+    )
+    ctx = SimpleNamespace(
+        chat=SimpleNamespace(
+            get_group_streams=get_group_streams,
+            open_session=open_session,
+        )
+    )
+
+    stream_id, resolved_scope, resolved_name = await resolve_chat_stream(
+        ctx,
+        call_type="group",
+        group_id="900000001",
+        account_id="1000000001",
+        scope="",
+    )
+
+    assert stream_id == "real-group-stream"
+    assert resolved_scope == ""
+    assert resolved_name == "测试语音群"
+    open_session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_group_memory_omits_empty_scope_preserves_overheard_and_uses_fast_fallback() -> None:
+    gateway = FakeGateway()
+    maisaka_context = FakeMaisakaContext()
+    ctx = SimpleNamespace(
+        llm=SimpleNamespace(generate=AsyncMock(side_effect=TimeoutError())),
+        gateway=gateway,
+        chat=SimpleNamespace(
+            get_group_streams=AsyncMock(
+                return_value={
+                    "success": True,
+                    "streams": [
+                        {
+                            "stream_id": "real-group-stream",
+                            "group_id": "900000001",
+                            "group_name": "测试语音群",
+                            "account_id": "1000000001",
+                            "scope": None,
+                        }
+                    ],
+                }
+            ),
+            open_session=AsyncMock(),
+        ),
+        maisaka=SimpleNamespace(context=maisaka_context),
+    )
+    fast_summarizer = AsyncMock(
+        return_value=(
+            '{"summary":"大家在语音里讨论缺氧高压导线和厕所管道炸裂。",'
+            '"facts":[{"fact":"群友乙的厕所管道炸了","evidence":"厕所管道全炸了"}]}'
+        )
+    )
+    writer = CallMemoryWriter(
+        ctx,
+        MemorySection(),
+        logging.getLogger(__name__),
+        fast_summarizer=fast_summarizer,
+    )
+    archive = CallArchive(
+        invite_at="invite-group-1",
+        caller=CallerContext(
+            call_type="group",
+            group_id="900000001",
+            group_name="测试语音群",
+        ),
+        turns=(
+            CallTurn("我把高压导线拉好了", "", 1.0, speaker_name="群友甲"),
+            CallTurn("厕所管道全炸了怎么办", "地狱模式啊这基地", 2.0, speaker_name="群友乙"),
+        ),
+        started_at=1_800_000_000.0,
+        ended_at=1_800_000_120.0,
+        account_id="1000000001",
+        scope="",
+        persist_group_memory=True,
+        bot_nickname="麦麦",
+    )
+
+    result = await writer.write(archive)
+
+    assert result.success and result.persisted and result.context_appended
+    assert result.turn_count == 2
+    assert "缺氧高压导线" in result.summary
+    fast_summarizer.assert_awaited_once()
+    _, routed_message, route_options = gateway.calls[0]
+    assert "scope" not in routed_message
+    assert route_options["route_metadata"]["platform_io_scope"] == ""
+    assert routed_message["message_info"]["user_info"]["user_id"] == "1000000001"
+    assert "群友甲：我把高压导线拉好了" in routed_message["processed_plain_text"]
+    assert "麦麦：地狱模式啊这基地" in routed_message["processed_plain_text"]
+    assert maisaka_context.calls[0][0] == "real-group-stream"
+
+
+@pytest.mark.asyncio
+async def test_parallel_live_voice_sync_to_maisaka_without_feedback_loop() -> None:
+    from maibot_qq_voice_call.constants import CALL_LIVE_SYNC_PREFIX, CALL_LIVE_SYNC_SOURCE
+
+    maisaka_context = FakeMaisakaContext()
+    ctx = SimpleNamespace(
+        maisaka=SimpleNamespace(context=maisaka_context),
+        message=SimpleNamespace(
+            get_recent=AsyncMock(
+                return_value={
+                    "success": True,
+                    "messages": [
+                        {
+                            "message_id": "m-old",
+                            "processed_plain_text": "我喜欢冷脸萌小女仆",
+                            "message_info": {
+                                "user_info": {"user_id": "200000001", "user_nickname": "Alice"}
+                            },
+                        },
+                        {
+                            "message_id": "m-sync",
+                            "processed_plain_text": f"{CALL_LIVE_SYNC_PREFIX} 23:20]\n群友甲：测试",
+                            "message_info": {
+                                "user_info": {"user_id": "1000000001", "user_nickname": "BotTest"}
+                            },
+                        },
+                    ],
+                }
+            )
+        ),
+    )
+    cfg = QQVoiceCallConfig()
+    cfg.group_call.member_nicknames = {"200000001": "测试群友A"}
+    orch = CallOrchestrator(ctx, cfg, logging.getLogger(__name__))
+    orch.active_call.set()
+    orch.call_archive_invite = "invite-parallel"
+    orch.caller_context = CallerContext(
+        call_type="group",
+        group_id="900000001",
+        group_name="测试语音群",
+        stream_id="real-group-stream",
+    )
+
+    # 1. Pre-call group chat messages are seeded into voice timeline (excluding sync echoes)
+    assert await orch._poll_live_chat_once() == 0
+    assert any("冷脸萌小女仆" in line for line in orch._recent_group_lines)
+    assert not any(CALL_LIVE_SYNC_PREFIX in line for line in orch._recent_group_lines)
+
+    # 2. Overheard voice speech + bot reply sync in parallel to Maisaka (replyable=False)
+    orch._record_overheard_group_turn("测试群友A", "我在群里刚发了个图你看到了吗")
+    orch._queue_voice_line_for_chat("麦麦", "看到了，冷脸萌小女仆确实好看", is_bot=True)
+    flushed = await orch._flush_live_voice_to_maisaka(force=True)
+
+    assert flushed is True
+    assert len(maisaka_context.calls) == 1
+    stream_id, segments, kwargs = maisaka_context.calls[0]
+    assert stream_id == "real-group-stream"
+    assert kwargs["replyable"] is False
+    assert kwargs["source_kind"] == CALL_LIVE_SYNC_SOURCE
+    assert "冷脸萌小女仆确实好看" in segments[0]["data"]
+    assert "我在群里刚发了个图你看到了吗" in segments[0]["data"]

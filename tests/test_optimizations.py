@@ -190,9 +190,9 @@ def test_asr_dynamic_corpus_deduplicates_and_skips_placeholder() -> None:
     asr = object.__new__(DashScopeRealtimeASR)
     asr.config = ASRSection(corpus_hint="MaiBot NapCat QQ")
 
-    asr.set_corpus_terms(("Casey", "妈妈", "用户", "QQ", "Casey"))
+    asr.set_corpus_terms(("BotTest", "妈妈", "用户", "QQ", "BotTest"))
 
-    assert asr.corpus_text == "MaiBot NapCat QQ Casey 妈妈"
+    assert asr.corpus_text == "MaiBot NapCat QQ BotTest 妈妈"
 
 
 @pytest.mark.asyncio
@@ -244,8 +244,8 @@ async def test_ringing_phase_prefetches_caller_context_and_warms_providers() -> 
 
     phases = iter(
         [
-            {"phase": "ringing", "inviteAt": "inv-99", "callerUin": "895682100"},
-            {"phase": "connected", "inviteAt": "inv-99", "callerUin": "895682100"},
+            {"phase": "ringing", "inviteAt": "inv-99", "callerUin": "200000001"},
+            {"phase": "connected", "inviteAt": "inv-99", "callerUin": "200000001"},
         ]
     )
 

@@ -34,6 +34,30 @@ class BridgeClient:
             )
         return token
 
+    async def _post_json(
+        self,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        request_timeout = timeout or self._config.request_timeout_seconds
+        async with self._session.post(
+            f"{self._base_url}{path}",
+            headers=self._headers,
+            json=payload or {},
+            timeout=ClientTimeout(total=request_timeout),
+        ) as response:
+            body = await response.json(content_type=None)
+            if response.status >= 400:
+                message = (
+                    body.get("message")
+                    if isinstance(body, dict) and body.get("message")
+                    else f"HTTP {response.status}"
+                )
+                raise RuntimeError(f"通话桥请求失败 ({path}): {message}")
+        return body if isinstance(body, dict) else {}
+
     async def current_call(self) -> dict[str, Any]:
         async with self._session.get(
             f"{self._base_url}/v1/calls/current",
@@ -44,6 +68,68 @@ class BridgeClient:
             payload = await response.json()
         data = payload.get("data", {})
         return data if isinstance(data, dict) else {}
+
+    async def join_group_call(
+        self,
+        group_id: str,
+        *,
+        group_name: str = "",
+        invite_uids: list[str] | None = None,
+        auto_open_mic: bool = True,
+    ) -> dict[str, Any]:
+        body = await self._post_json(
+            "/v1/calls/group/join",
+            {
+                "groupId": str(group_id).strip(),
+                "groupName": group_name.strip(),
+                "inviteUids": list(invite_uids or []),
+                "autoOpenMic": bool(auto_open_mic),
+            },
+        )
+        data = body.get("data", {})
+        return data if isinstance(data, dict) else {}
+
+    async def leave_call(self) -> dict[str, Any]:
+        return await self._post_json("/v1/calls/group/leave", {})
+
+    async def get_group_room_info(self, group_id: str) -> dict[str, Any]:
+        body = await self._post_json(
+            "/v1/calls/group/info",
+            {"groupId": str(group_id).strip()},
+            timeout=max(self._config.request_timeout_seconds, 6.0),
+        )
+        data = body.get("data", {})
+        return data if isinstance(data, dict) else {}
+
+    async def set_mic(self, open_mic: bool, *, notify_server: bool = True) -> dict[str, Any]:
+        body = await self._post_json(
+            "/v1/calls/mic",
+            {"open": bool(open_mic), "notifyServer": bool(notify_server)},
+        )
+        data = body.get("data", {})
+        return data if isinstance(data, dict) else {}
+
+    async def sync_group_policy(
+        self,
+        *,
+        auto_accept_invites: bool,
+        allowed_groups: list[str],
+        auto_open_mic: bool,
+    ) -> bool:
+        try:
+            async with self._session.post(
+                f"{self._base_url}/v1/config/group-policy",
+                headers=self._headers,
+                json={
+                    "autoAcceptInvites": bool(auto_accept_invites),
+                    "allowedGroups": [str(g).strip() for g in allowed_groups if str(g).strip()],
+                    "autoOpenMic": bool(auto_open_mic),
+                },
+                timeout=ClientTimeout(total=self._config.request_timeout_seconds),
+            ) as response:
+                return 200 <= response.status < 300
+        except Exception:
+            return False
 
     async def health(self) -> bool:
         try:
